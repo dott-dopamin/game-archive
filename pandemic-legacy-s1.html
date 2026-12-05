@@ -644,7 +644,10 @@ body{min-width:0;}
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 const db=supabase.createClient('https://yqvjgalmjrydfygtozgo.supabase.co','sb_publishable_8K_sITH95Nkikw8-tdyDwQ_-JFzo94Z');
-const $=s=>document.querySelector(s);
+// V138: The popup contains only the original tracker DOM; all state and saves
+// remain owned by THIS primary window. Never open a second independent editor.
+let trackerPopup=null, trackerPopupAnchor=null, trackerPopupOverlay=null;
+const $=s=>document.querySelector(s)||(!trackerPopup?.closed?trackerPopup?.document?.querySelector(s):null);
 const months=Array.from({length:12},(_,i)=>`${i+1}월`);
 let state=null,isAdmin=false,canEdit=false,accessCode='',saveTimer=null;
 let sessionPhotoCache=new Map(),modalExistingPhotos=[],modalPendingPhotos=[],modalDeletedPhotoIds=[];
@@ -1037,8 +1040,8 @@ async function resetInfectionTracker(){if(!canEdit||!confirm('감염 덱 트래�
 function undoInfectionTracker(){if(!infectionUndoStack.length)return;state.infection_tracker=infectionUndoStack.pop();refreshInfectionDisplayOrder();renderInfectionTracker();queueSave();}
 
 function enableMacroTableWheelBridge(){
-  const tableWrap=document.querySelector('.macro-table-wrap');
-  const dialogScroll=document.querySelector('#infectionModal .infection-dialog-scroll');
+  const tableWrap=$('.macro-table-wrap');
+  const dialogScroll=$('#infectionModal .infection-dialog-scroll');
   if(!tableWrap||!dialogScroll||tableWrap.dataset.wheelBridge==='1')return;
   tableWrap.dataset.wheelBridge='1';
   tableWrap.addEventListener('wheel',e=>{
@@ -1052,8 +1055,86 @@ function enableMacroTableWheelBridge(){
   },{passive:false});
 }
 
-function openInfectionTracker(){infectionModalScrollY=window.scrollY||window.pageYOffset||0;document.body.classList.add('infection-modal-open');document.body.style.position='fixed';document.body.style.top=`-${infectionModalScrollY}px`;document.body.style.left='0';document.body.style.right='0';document.body.style.width='100%';$('#infectionModal').classList.remove('hidden');refreshInfectionDisplayOrder();renderInfectionTracker();requestAnimationFrame(enableMacroTableWheelBridge);}
-function closeInfectionTracker(){if($('#infectionModal').classList.contains('hidden'))return;$('#infectionModal').classList.add('hidden');document.body.classList.remove('infection-modal-open');document.body.style.position='';document.body.style.top='';document.body.style.left='';document.body.style.right='';document.body.style.width='';window.scrollTo(0,infectionModalScrollY);}
+// Only the display moves to the second monitor; its buttons call functions in
+// the primary page. This prevents a second V114 auto-save instance/data race.
+function restoreTrackerPopupOverlay(){
+  const overlay=trackerPopupOverlay;
+  if(!overlay)return;
+  overlay.classList.add('hidden');
+  try{
+    if(trackerPopupAnchor?.parentNode){
+      trackerPopupAnchor.parentNode.insertBefore(overlay,trackerPopupAnchor);
+      trackerPopupAnchor.remove();
+    }else document.body.appendChild(overlay);
+  }catch(error){console.warn('트래커 창 원위치 복구:',error);}
+  trackerPopupOverlay=null;
+  trackerPopupAnchor=null;
+}
+function openInfectionTracker(){
+  // Re-clicking the button focuses the same existing popup, not another editor.
+  if(trackerPopup&&!trackerPopup.closed&&trackerPopupOverlay){
+    trackerPopup.focus();return;
+  }
+  if(trackerPopupOverlay)restoreTrackerPopupOverlay();
+  const overlay=document.getElementById('infectionModal');
+  if(!overlay)return;
+  const popup=window.open('','jeiPandemicS1Tracker','popup=yes,width=1530,height=950,resizable=yes,scrollbars=yes');
+  if(!popup){
+    alert('감염 트래커 새 창이 차단되었어요. 브라우저에서 이 사이트의 팝업을 허용해 주세요.');
+    return;
+  }
+  try{
+    const stylesheet=[...document.querySelectorAll('style,link[rel="stylesheet"]')]
+      .map(el=>el.outerHTML).join('\n');
+    const base=new URL('.',window.location.href).href;
+    popup.document.open();
+    popup.document.write(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base href="${base}"><title>팬데믹 레거시 S1 · 감염 덱 트래커</title>${stylesheet}<style>html,body{margin:0;min-width:0;min-height:100%;background:#0d1418}.infection-modal-bg{background:#0d1418;padding:8px}.macro-infection-dialog{width:min(1600px,100%);max-height:calc(100dvh - 16px)}</style></head><body></body></html>`);
+    popup.document.close();
+    trackerPopupAnchor=document.createComment('Tracker returned here when popup closes');
+    overlay.parentNode.insertBefore(trackerPopupAnchor,overlay);
+    trackerPopupOverlay=overlay;
+    trackerPopup=popup;
+    // appendChild adopts the original node, including registered event handlers.
+    popup.document.body.appendChild(overlay);
+    // The generated count buttons have inline handlers that resolve global
+    // functions against the popup window, so expose the original functions.
+    popup.setInfectionCityCardCount=window.setInfectionCityCardCount;
+    popup.cycleInfectionRoundCell=window.cycleInfectionRoundCell;
+    popup.decrementInfectionRoundCell=window.decrementInfectionRoundCell;
+    popup.document.addEventListener('keydown',e=>{
+      if(e.key==='Escape'){e.preventDefault();closeInfectionTracker();}
+    });
+    popup.addEventListener('pagehide',()=>{
+      if(trackerPopup===popup){restoreTrackerPopupOverlay();trackerPopup=null;}
+    });
+    overlay.classList.remove('hidden');
+    refreshInfectionDisplayOrder();
+    renderInfectionTracker();
+    popup.requestAnimationFrame(enableMacroTableWheelBridge);
+    popup.focus();
+  }catch(error){
+    console.error('감염 트래커 창을 열지 못했습니다:',error);
+    restoreTrackerPopupOverlay();
+    if(trackerPopup===popup)trackerPopup=null;
+    try{popup.close();}catch(e){}
+    alert('트래커 새 창을 열지 못했어요. 팝업 허용 설정을 확인해 주세요.');
+  }
+}
+function closeInfectionTracker(){
+  const popup=trackerPopup;
+  if(popup){
+    restoreTrackerPopupOverlay();
+    trackerPopup=null;
+    if(!popup.closed)popup.close();
+    return;
+  }
+  const modal=$('#infectionModal');if(modal)modal.classList.add('hidden');
+}
+window.addEventListener('pagehide',()=>{
+  // Popup cannot survive after its owning editor closes or navigates away.
+  const popup=trackerPopup;
+  if(popup&&!popup.closed){restoreTrackerPopupOverlay();trackerPopup=null;popup.close();}
+});
 
 function playerDeckTracker(){if(!state.player_deck_tracker)state.player_deck_tracker=defaultPlayerDeckTracker();return state.player_deck_tracker;}
 function playerDeckInfo(){
@@ -1372,7 +1453,7 @@ $('#characterRoleDeleteCancel').onclick=cancelDeleteCharacterRole;
 $('#characterRoleDeleteYes').onclick=confirmDeleteCharacterRole;
 ['characterRoleJob','characterRoleName','characterRoleWounds','characterRoleUpgrades','characterRoleRelationships','characterRoleNotes'].forEach(id=>$('#'+id).oninput=characterRoleInput);
 $('#characterRoleMissing').onchange=characterRoleInput;
-$('#unlockBtn').onclick=unlock;$('#codeInput').onkeydown=e=>{if(e.key==='Enter')unlock()};$('#addScheduleBtn').onclick=()=>openSchedule();$('#cancelSchedule').onclick=()=>$('#scheduleModal').classList.add('hidden');$('#saveSchedule').onclick=saveSchedule;$('#cancelSession').onclick=()=>$('#sessionModal').classList.add('hidden');$('#saveSession').onclick=saveSession;document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#characterRoleModal').classList.contains('hidden')){closeCharacterRole();return;}if(e.key==='Escape'&&!$('#infectionModal').classList.contains('hidden')){closeInfectionTracker();return;}if(e.key==='Escape'&&!$('#photoLightbox').classList.contains('hidden')){closePhotoLightbox();return;}if(!$('#photoLightbox').classList.contains('hidden')){if(e.key==='ArrowLeft'){lightboxIndex--;renderPhotoLightbox();}else if(e.key==='ArrowRight'){lightboxIndex++;renderPhotoLightbox();}return;}if(e.key==='Escape'&&!$('#scheduleModal').classList.contains('hidden')){$('#scheduleModal').classList.add('hidden');return;}if(e.key==='Escape'&&!$('#sessionModal').classList.contains('hidden'))$('#sessionModal').classList.add('hidden')});
+$('#unlockBtn').onclick=unlock;$('#codeInput').onkeydown=e=>{if(e.key==='Enter')unlock()};$('#addScheduleBtn').onclick=()=>openSchedule();$('#cancelSchedule').onclick=()=>$('#scheduleModal').classList.add('hidden');$('#saveSchedule').onclick=saveSchedule;$('#cancelSession').onclick=()=>$('#sessionModal').classList.add('hidden');$('#saveSession').onclick=saveSession;document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#characterRoleModal').classList.contains('hidden')){closeCharacterRole();return;}if(e.key==='Escape'&&!trackerPopup&&!$('#infectionModal').classList.contains('hidden')){closeInfectionTracker();return;}if(e.key==='Escape'&&!$('#photoLightbox').classList.contains('hidden')){closePhotoLightbox();return;}if(!$('#photoLightbox').classList.contains('hidden')){if(e.key==='ArrowLeft'){lightboxIndex--;renderPhotoLightbox();}else if(e.key==='ArrowRight'){lightboxIndex++;renderPhotoLightbox();}return;}if(e.key==='Escape'&&!$('#scheduleModal').classList.contains('hidden')){$('#scheduleModal').classList.add('hidden');return;}if(e.key==='Escape'&&!$('#sessionModal').classList.contains('hidden'))$('#sessionModal').classList.add('hidden')});
 
 /* JEI V114 - straightforward serialized autosave; no backup panels or write-lock states. */
 const JEI_V114=(()=>{
