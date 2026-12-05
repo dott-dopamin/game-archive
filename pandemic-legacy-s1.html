@@ -650,6 +650,9 @@ let trackerPopup=null, trackerPopupAnchor=null, trackerPopupOverlay=null;
 const $=s=>document.querySelector(s)||(!trackerPopup?.closed?trackerPopup?.document?.querySelector(s):null);
 const months=Array.from({length:12},(_,i)=>`${i+1}월`);
 let state=null,isAdmin=false,canEdit=false,accessCode='',saveTimer=null;
+// Save using the same access path that successfully opened the campaign.
+// Having a Supabase session does not guarantee table UPDATE permission.
+let s1StateAccessMode='password';
 let sessionPhotoCache=new Map(),modalExistingPhotos=[],modalPendingPhotos=[],modalDeletedPhotoIds=[];
 
 function defaultInfectionTracker(){return {current_round:0,round_counts:{},city_card_counts:{},epidemics:0,configured_total:48};}
@@ -727,8 +730,8 @@ function mergeState(s){const d=defaultState(),stored=Array.isArray(s?.players)?s
     meta.current_character_ids=s.meta.current_character_ids.filter(id=>character_roles.some(r=>r.id===id)).slice(0,4);
   }
   return {diseases:normalizeDiseaseRecords(s?.diseases),character_roles,meta,players:d.players.map((p,i)=>{const saved=stored.find(x=>x?.name===p.name)||stored[i]||{};return {...p,...saved,name:p.name};}),infection_tracker:migrateInfectionTracker(s?.infection_tracker),player_deck_tracker:{...defaultPlayerDeckTracker(),...(s?.player_deck_tracker||{})},panic_levels:normalizePanicLevels(s?.panic_levels),schedules:Array.isArray(s?.schedules)?s.schedules:d.schedules,sessions:Array.isArray(s?.sessions)?s.sessions:[]};}
-async function boot(){const {data:{session}}=await db.auth.getSession();isAdmin=!!session;if(isAdmin){const {data,error}=await db.from('pandemic_legacy_s1_state').select('data').eq('id',1).single();if(!error&&data){state=mergeState(data.data);canEdit=true;openApp();return;}}}
-async function unlock(){const code=$('#codeInput').value.trim();if(!code)return;$('#gateError').textContent='';const {data,error}=await db.rpc('get_pandemic_legacy_s1',{p_code:code});if(error){console.error(error);$('#gateError').textContent=error.code==='P0001'?'비밀번호가 맞지 않아요.':'연결 설정을 확인해주세요.';return;}accessCode=code;state=mergeState(data);canEdit=true;sessionStorage.setItem('pandemicLegacyS1Code',code);openApp();}
+async function boot(){const {data:{session}}=await db.auth.getSession();isAdmin=!!session;if(isAdmin){const {data,error}=await db.from('pandemic_legacy_s1_state').select('data').eq('id',1).single();if(!error&&data){s1StateAccessMode='direct';state=mergeState(data.data);canEdit=true;openApp();return;}}}
+async function unlock(){const code=$('#codeInput').value.trim();if(!code)return;$('#gateError').textContent='';const {data,error}=await db.rpc('get_pandemic_legacy_s1',{p_code:code});if(error){console.error(error);$('#gateError').textContent=error.code==='P0001'?'비밀번호가 맞지 않아요.':'연결 설정을 확인해주세요.';return;}accessCode=code;s1StateAccessMode='password';state=mergeState(data);canEdit=true;sessionStorage.setItem('pandemicLegacyS1Code',code);openApp();}
 function openApp(){$('#gate').classList.add('hidden');$('#app').classList.remove('hidden');$('#addScheduleBtn').classList.toggle('hidden',!canEdit);JEI_V114.init();render();}
 function render(){renderDiseaseRecords();renderPlayers();renderStatus();renderMonths();renderInfectionTracker();renderPlayerDeckTracker();renderSchedules();renderSessions();}
 function renderDiseaseRecords(){
@@ -1085,7 +1088,11 @@ async function saveConfirmedInfectionChange(){
   const ok=await saveState();
   if(!ok){
     const win=trackerPopup&&!trackerPopup.closed?trackerPopup:window;
-    win.alert('서버에 저장하지 못했어요. 이 창과 원래 팬데믹 페이지를 닫거나 새로고침하지 마세요. 기존 입력은 브라우저에 임시 보관됩니다.');
+    const err=JEI_V114.getLastSaveError?.();
+    const errorCode=String(err?.code||'NO_CODE');
+    const errorText=String(err?.message||'서버 저장 실패').slice(0,220);
+    const safeText=accessCode?errorText.split(accessCode).join('[비밀번호 숨김]'):errorText;
+    win.alert('서버에 저장하지 못했어요.\n오류 코드: '+errorCode+'\n원인: '+safeText+'\n\n이 창과 원래 팬데믹 페이지를 닫거나 새로고침하지 마세요. 기존 입력은 브라우저에 임시 보관됩니다.');
   }
 }
 async function clearCurrentInfectionRound(){
@@ -1529,7 +1536,7 @@ const JEI_V114=(()=>{
   const draftKey='JEI-PANDEMIC-V114-DRAFT-'+season;
   const table='pandemic_legacy_'+season+'_state';
   let changed=0,saved=0,inFlight=null,retryTimer=null,navigating=false,ready=false;
-  let confirmedSnapshot='';
+  let confirmedSnapshot='',lastSaveFailure=null;
   const copy=x=>JSON.parse(JSON.stringify(x));
   const status=message=>{const e=document.getElementById('saveState');if(e)e.textContent=message;};
   function saveDraft(){
@@ -1545,17 +1552,32 @@ const JEI_V114=(()=>{
     clearTimeout(saveTimer);clearTimeout(retryTimer);
   }
   async function writeRemote(payload){
-    if(isAdmin){
-      const {data,error}=await db.from(table).update({data:payload,updated_at:new Date().toISOString()}).eq('id',1).select('id');
+    const saveWithExistingRpc=async()=>{
+      const {error}=await db.rpc('save_pandemic_legacy_'+season,{p_code:accessCode||null,p_data:payload});
       if(error)throw error;
-      if(!Array.isArray(data)||data.length!==1)throw Error('저장할 기록을 찾지 못했습니다.');
-    }else{
-      const {error}=await db.rpc('save_pandemic_legacy_'+season,{p_code:accessCode,p_data:payload});
-      if(error)throw error;
+    };
+    // A password unlock always saves through its verified password RPC,
+    // even when the user happens to have an unrelated Supabase login.
+    if(s1StateAccessMode!=='direct')return await saveWithExistingRpc();
+
+    const {data,error}=await db.from(table).update({data:payload,updated_at:new Date().toISOString()}).eq('id',1).select('id');
+    if(!error&&Array.isArray(data)&&data.length===1)return;
+    if(error&&error.code!=='42501')throw error;
+    // Authenticated clients may SELECT the singleton but have no UPDATE RLS.
+    // Verify the existing row before using the already-installed secure RPC.
+    // Never create a new row or reset any campaign data.
+    const {data:existing,error:lookupError}=await db.from(table).select('id').eq('id',1).maybeSingle();
+    if(lookupError)throw lookupError;
+    if(!existing){
+      const missing=new Error('시즌1 원본 기록(id=1)을 확인할 수 없어 저장을 중단했습니다.');
+      missing.code='S1_STATE_ROW_MISSING';
+      throw missing;
     }
+    await saveWithExistingRpc();
+    // sendPending() still verifies the resulting remote state before success.
   }
   async function readRemote(){
-    if(isAdmin){
+    if(s1StateAccessMode==='direct'){
       const {data,error}=await db.from(table).select('data').eq('id',1).single();
       if(error)throw error;return data?.data;
     }
@@ -1578,12 +1600,14 @@ const JEI_V114=(()=>{
           if(stable(returned)!==stable(payload))throw Error('서버에서 저장된 내용이 다르게 조회되었습니다.');
         }
         confirmedSnapshot=JSON.stringify(payload);
+        lastSaveFailure=null;
         saved=n;
         if(saved===changed){
           try{localStorage.removeItem(draftKey);}catch(e){}
           status('✓ 자동 저장됨');
         }
       }catch(e){
+        lastSaveFailure=e;
         console.error('팬데믹 '+season+' 저장 오류:',e);
         status('⚠ 서버 저장 실패 · 잠시 후 재시도');
         clearTimeout(retryTimer);
@@ -1662,7 +1686,7 @@ const JEI_V114=(()=>{
     window.addEventListener('pagehide',()=>{if(changed>saved)saveDraft();});
   }
   protectNavigation();
-  return {init,saveNow,queueSave,flush};
+  return {init,saveNow,queueSave,flush,getLastSaveError:()=>lastSaveFailure};
 })();
 
 boot();
